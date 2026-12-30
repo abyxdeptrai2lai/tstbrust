@@ -1,7 +1,7 @@
-#![windows_subsystem = "windows"] // Ẩn cửa sổ console màu đen
+#![windows_subsystem = "windows"]
 
 use std::ffi::c_void;
-use std::mem::size_of;
+use std::mem::{size_of, transmute};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -15,6 +15,7 @@ use winit::window::WindowId;
 
 use windows::core::s;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, FindWindowA, GetClassNameA};
 
 // ==========================================
@@ -23,6 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, FindWindowA, GetClass
 
 #[repr(C)]
 #[derive(Copy, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 enum AccentState {
     AccentDisabled = 0,
     AccentEnableGradient = 1,
@@ -47,13 +49,8 @@ struct WindowCompositionAttribData {
     cb_data: usize,
 }
 
-#[link(name = "user32")]
-extern "system" {
-    fn SetWindowCompositionAttribute(
-        hwnd: HWND,
-        data: *mut WindowCompositionAttribData,
-    ) -> BOOL;
-}
+type SetWindowCompositionAttributeFn =
+    unsafe extern "system" fn(hwnd: HWND, data: *mut WindowCompositionAttribData) -> BOOL;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum TaskbarMode {
@@ -69,13 +66,27 @@ impl TaskbarMode {
             TaskbarMode::Normal => (AccentState::AccentDisabled, 0x00000000),
             TaskbarMode::Clear => (AccentState::AccentEnableTransparentGradient, 0x00000000),
             TaskbarMode::Blur => (AccentState::AccentEnableBlurBehind, 0x00000000),
-            // 0x80000000 = Màu đen với độ trong suốt 50% (tạo hiệu ứng Acrylic đẹp nhất)
             TaskbarMode::Acrylic => (AccentState::AccentEnableAcrylicBlurBehind, 0x80000000),
         }
     }
 }
 
-fn apply_taskbar_effect(hwnd: HWND, state: AccentState, abgr_color: u32) {
+fn get_set_window_composition_attribute() -> Option<SetWindowCompositionAttributeFn> {
+    unsafe {
+        let module = GetModuleHandleA(s!("user32.dll")).ok()?;
+        let proc = GetProcAddress(module, s!("SetWindowCompositionAttribute"))?;
+        Some(transmute::<*const (), SetWindowCompositionAttributeFn>(
+            proc as *const (),
+        ))
+    }
+}
+
+fn apply_taskbar_effect(
+    api: SetWindowCompositionAttributeFn,
+    hwnd: HWND,
+    state: AccentState,
+    abgr_color: u32,
+) {
     let mut policy = AccentPolicy {
         accent_state: state,
         accent_flags: 2,
@@ -90,8 +101,14 @@ fn apply_taskbar_effect(hwnd: HWND, state: AccentState, abgr_color: u32) {
     };
 
     unsafe {
-        let _ = SetWindowCompositionAttribute(hwnd, &mut data);
+        let _ = api(hwnd, &mut data);
     }
+}
+
+struct EnumParams {
+    api: SetWindowCompositionAttributeFn,
+    state: AccentState,
+    color: u32,
 }
 
 unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -100,22 +117,26 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     if len > 0 {
         let name = String::from_utf8_lossy(&class_name[..len as usize]);
         if name == "Shell_SecondaryTrayWnd" {
-            let (state, color) = *(lparam.0 as *const (AccentState, u32));
-            apply_taskbar_effect(hwnd, state, color);
+            let params = &*(lparam.0 as *const EnumParams);
+            apply_taskbar_effect(params.api, hwnd, params.state, params.color);
         }
     }
     BOOL(1)
 }
 
 fn update_all_taskbars(mode: TaskbarMode) {
+    let Some(api) = get_set_window_composition_attribute() else {
+        return;
+    };
+
     let (state, color) = mode.to_accent_params();
     unsafe {
         if let Ok(hwnd) = FindWindowA(s!("Shell_TrayWnd"), None) {
             if !hwnd.0.is_null() {
-                apply_taskbar_effect(hwnd, state, color);
+                apply_taskbar_effect(api, hwnd, state, color);
             }
         }
-        let params = (state, color);
+        let params = EnumParams { api, state, color };
         let _ = EnumWindows(
             Some(enum_windows_proc),
             LPARAM(&params as *const _ as isize),
@@ -133,13 +154,12 @@ fn create_default_icon() -> Icon {
 
     for y in 0..height {
         for x in 0..width {
-            // Vẽ một hình chữ nhật trong suốt có viền xanh dương (mô phỏng thanh taskbar)
             if x == 0 || x == width - 1 || y == 0 || y == height - 1 {
-                rgba.extend_from_slice(&[0, 162, 232, 255]); // Viền xanh
+                rgba.extend_from_slice(&[0, 162, 232, 255]);
             } else if y > 10 {
-                rgba.extend_from_slice(&[0, 162, 232, 180]); // Thanh taskbar phía dưới
+                rgba.extend_from_slice(&[0, 162, 232, 180]);
             } else {
-                rgba.extend_from_slice(&[255, 255, 255, 40]); // Nền mờ
+                rgba.extend_from_slice(&[255, 255, 255, 40]);
             }
         }
     }
@@ -180,7 +200,6 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // Xử lý sự kiện click vào menu chuột phải của System Tray
         if let Ok(event) = MenuEvent::receiver().try_recv() {
             let mut mode_lock = self.current_mode.lock().unwrap();
 
@@ -193,7 +212,6 @@ impl ApplicationHandler for App {
             } else if event.id == self.item_acrylic.id() {
                 *mode_lock = TaskbarMode::Acrylic;
             } else if event.id == self.item_exit.id() {
-                // Trả lại taskbar bình thường trước khi thoát
                 update_all_taskbars(TaskbarMode::Normal);
                 event_loop.exit();
                 return;
@@ -209,19 +227,16 @@ impl ApplicationHandler for App {
 }
 
 fn main() {
-    let initial_mode = TaskbarMode::Clear; // Mặc định là Trong suốt hoàn toàn
+    let initial_mode = TaskbarMode::Clear;
     let current_mode = Arc::new(Mutex::new(initial_mode));
 
-    // Tạo Thread chạy ngầm để liên tục giữ hiệu ứng cho Taskbar
     let mode_for_thread = Arc::clone(&current_mode);
     thread::spawn(move || loop {
         let mode = *mode_for_thread.lock().unwrap();
         update_all_taskbars(mode);
-        // Ngủ 150ms để cực kỳ nhẹ CPU (~0.0% CPU) nhưng vẫn phản hồi nhanh khi mở Start Menu
         thread::sleep(Duration::from_millis(150));
     });
 
-    // Tạo Menu chuột phải
     let tray_menu = Menu::new();
     let item_clear = CheckMenuItem::new("Clear (Trong suốt)", true, true, None);
     let item_blur = CheckMenuItem::new("Blur (Mờ)", true, false, None);
@@ -236,7 +251,6 @@ fn main() {
     let _ = tray_menu.append(&PredefinedMenuItem::separator());
     let _ = tray_menu.append(&item_exit);
 
-    // Khởi tạo Icon ở khay hệ thống
     let _tray_icon = TrayIconBuilder::new()
         .with_menu(Box::new(tray_menu))
         .with_tooltip("TranslucentTB Rust")
@@ -244,7 +258,6 @@ fn main() {
         .build()
         .expect("Không thể tạo Tray Icon");
 
-    // Khởi chạy Event Loop
     let event_loop = EventLoop::new().unwrap();
     event_loop.set_control_flow(ControlFlow::Wait);
 
