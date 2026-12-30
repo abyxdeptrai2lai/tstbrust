@@ -24,7 +24,7 @@ jobs:
 
       - name: Build release exe
         shell: pwsh
-        run: cargo build --release --locked
+        run: cargo build --release
 
       - name: Prepare artifact
         shell: pwsh
